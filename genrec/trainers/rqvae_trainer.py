@@ -2,6 +2,7 @@
 rqvae trainer
 """
 import gin
+import logging
 import os
 import numpy as np
 import time
@@ -102,6 +103,105 @@ def health_selection_key(health, min_codebook_usage):
     if usage >= min_codebook_usage:
         return (1, -collision, usage)
     return (0, usage, -collision)
+
+
+# Checkpoint field holding the health snapshot of the currently selected best
+# checkpoint. ``codebook_health`` is the legacy field name from the original
+# implementation and remains the fallback for old-format files.
+_BEST_HEALTH_FIELD = "best_codebook_health"
+
+
+def metrics_from_health_snapshot(health):
+    """Rebuild the results.json health block for a saved health snapshot."""
+    return {
+        "collision_rate": float(health["collision_rate"]),
+        "unique_semantic_ids": int(health["unique_semantic_ids"]),
+        "total_items": int(health["total_items"]),
+        "layer_usage": list(health["layer_usage"]),
+        "layer_max_frequency": list(health["layer_max_frequency"]),
+        "min_codebook_usage": float(health["min_codebook_usage"]),
+    }
+
+
+def save_best_health_checkpoint(
+    save_dir_root,
+    model,
+    optimizer,
+    scheduler,
+    health,
+    best_health_key,
+    best_metrics,
+    min_codebook_usage,
+    progress,
+):
+    """Persist the newly selected best checkpoint.
+
+    The caller is responsible for the strict-better comparison that authorizes
+    this write; this function only encodes the on-disk format so epoch and
+    iteration modes can never drift apart. The health gate uses the exact same
+    ``min_codebook_usage`` comparison as :func:`health_selection_key`.
+
+    ``progress`` is ``{"epoch": int}`` or ``{"iter": int}``.
+    """
+    is_healthy = health["min_codebook_usage"] >= min_codebook_usage
+    state = {
+        **progress,
+        "model": model.state_dict(),
+        "model_config": model.config,
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "best_health_key": best_health_key,
+        # Snapshot stored twice under both names so older consumers keep
+        # working while resume can recover the full best-checkpoint state.
+        "codebook_health": health,
+        _BEST_HEALTH_FIELD: health,
+        "best_metrics": best_metrics,
+    }
+    os.makedirs(save_dir_root, exist_ok=True)
+    path = os.path.join(
+        save_dir_root,
+        "checkpoint_best_health.pt" if is_healthy
+        else "checkpoint_best_candidate.pt",
+    )
+    torch.save(state, path)
+    return path, is_healthy
+
+
+def restore_selection_state(state, min_codebook_usage):
+    """Recover best-checkpoint selection state when resuming training.
+
+    Returns ``(best_health_key, best_health, best_metrics)``. Every field is
+    optional in the checkpoint: legacy files produced before resume support
+    only carry model/optimizer state and must degrade gracefully instead of
+    crashing. Epoch/iter progress stays in the caller, which owns
+    ``steps_per_epoch``.
+    """
+    best_health_key = None
+    best_health = None
+    best_metrics = None
+
+    raw_key = state.get("best_health_key")
+    if raw_key is not None:
+        best_health_key = tuple(raw_key)
+
+    best_health = state.get(_BEST_HEALTH_FIELD)
+    if best_health is None:
+        # Legacy best checkpoints stored the snapshot under this name.
+        best_health = state.get("codebook_health")
+
+    raw_metrics = state.get("best_metrics")
+    if raw_metrics is not None:
+        best_metrics = dict(raw_metrics)
+    elif best_health is not None:
+        best_metrics = metrics_from_health_snapshot(best_health)
+
+    # Recompute the key from the stored snapshot when an old checkpoint
+    # predates ``best_health_key`` but does carry health statistics, so the
+    # strict-better gate below still has something to compare against.
+    if best_health_key is None and best_health is not None:
+        best_health_key = health_selection_key(best_health, min_codebook_usage)
+
+    return best_health_key, best_health, best_metrics
 
 
 @gin.configurable
@@ -282,19 +382,38 @@ def train(
     start_epoch = 0
     start_step = 0
     best_health_key = None
+    # Health snapshot / results.json metrics of the checkpoint currently
+    # selected as best. Carried across resume so a worse post-resume run can
+    # neither overwrite the saved best nor make results.json describe weights
+    # that no longer match.
+    best_health_snapshot = None
+    best_metrics = None
     if pretrained_rqvae_path is not None:
         model.load_pretrained(pretrained_rqvae_path)
-        state = torch.load(pretrained_rqvae_path, map_location=device, weights_only=False)
-        optimizer.load_state_dict(state["optimizer"])
-        if "scheduler" in state:
-            scheduler.load_state_dict(state["scheduler"])
-        if state.get("best_health_key") is not None:
-            best_health_key = tuple(state["best_health_key"])
-        if "epoch" in state:
-            start_epoch = state["epoch"] + 1
+        resume_state = torch.load(
+            pretrained_rqvae_path, map_location=device, weights_only=False
+        )
+        # Old checkpoints may lack optimizer/scheduler state entirely; guard
+        # each field so resuming a legacy file degrades instead of crashing.
+        if "optimizer" in resume_state:
+            optimizer.load_state_dict(resume_state["optimizer"])
+        else:
+            logging.getLogger(__name__).warning(
+                "Resume checkpoint %s has no optimizer state; starting from a "
+                "fresh optimizer.", pretrained_rqvae_path,
+            )
+        if "scheduler" in resume_state:
+            scheduler.load_state_dict(resume_state["scheduler"])
+        (
+            best_health_key,
+            best_health_snapshot,
+            best_metrics,
+        ) = restore_selection_state(resume_state, min_codebook_usage)
+        if "epoch" in resume_state:
+            start_epoch = int(resume_state["epoch"]) + 1
             start_step = start_epoch * steps_per_epoch
-        elif "iter" in state:
-            start_step = state["iter"] + 1
+        elif "iter" in resume_state:
+            start_step = int(resume_state["iter"]) + 1
             start_epoch = start_step // steps_per_epoch
 
     model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
@@ -426,31 +545,23 @@ def train(
 
                         candidate_key = health_selection_key(
                             health, min_codebook_usage)
+                        # Strict improvement only: a key equal to or worse than
+                        # the resumed best must never replace it on disk.
                         if best_health_key is None or candidate_key > best_health_key:
                             best_health_key = candidate_key
-                            is_healthy = (
-                                health["min_codebook_usage"] >= min_codebook_usage
-                            )
-                            state = {
-                                "epoch": epoch,
-                                "model": accelerator.unwrap_model(model).state_dict(),
-                                "model_config": accelerator.unwrap_model(model).config,
-                                "optimizer": optimizer.state_dict(),
-                                "scheduler": scheduler.state_dict(),
-                                "best_health_key": best_health_key,
-                                "codebook_health": health,
-                            }
-                            os.makedirs(save_dir_root, exist_ok=True)
-                            torch.save(
-                                state,
-                                os.path.join(
-                                    save_dir_root,
-                                    (
-                                        "checkpoint_best_health.pt"
-                                        if is_healthy
-                                        else "checkpoint_best_candidate.pt"
-                                    ),
-                                ),
+                            best_health_snapshot = health
+                            best_metrics = final_eval_metrics
+                            raw_model = accelerator.unwrap_model(model)
+                            path, is_healthy = save_best_health_checkpoint(
+                                save_dir_root=save_dir_root,
+                                model=raw_model,
+                                optimizer=optimizer,
+                                scheduler=scheduler,
+                                health=health,
+                                best_health_key=best_health_key,
+                                best_metrics=best_metrics,
+                                min_codebook_usage=min_codebook_usage,
+                                progress={"epoch": epoch},
                             )
                             tqdm.write(
                                 (
@@ -459,7 +570,7 @@ def train(
                                     else "Saved new best candidate (below health gate): "
                                 )
                                 + f"min_usage={health['min_codebook_usage']:.2%}, "
-                                f"collision={health['collision_rate']:.4%}"
+                                f"collision={health['collision_rate']:.4%} -> {path}"
                             )
 
                 if accelerator.is_main_process:
@@ -471,6 +582,8 @@ def train(
                             "optimizer": optimizer.state_dict(),
                             "scheduler": scheduler.state_dict(),
                             "best_health_key": best_health_key,
+                            _BEST_HEALTH_FIELD: best_health_snapshot,
+                            "best_metrics": best_metrics,
                         }
                         if not os.path.exists(save_dir_root):
                             os.makedirs(save_dir_root)
@@ -576,31 +689,23 @@ def train(
 
                         candidate_key = health_selection_key(
                             health, min_codebook_usage)
+                        # Strict improvement only; the resumed best key keeps a
+                        # worse post-interruption run from overwriting it.
                         if best_health_key is None or candidate_key > best_health_key:
                             best_health_key = candidate_key
-                            is_healthy = (
-                                health["min_codebook_usage"] >= min_codebook_usage
-                            )
-                            state = {
-                                "iter": iter,
-                                "model": accelerator.unwrap_model(model).state_dict(),
-                                "model_config": accelerator.unwrap_model(model).config,
-                                "optimizer": optimizer.state_dict(),
-                                "scheduler": scheduler.state_dict(),
-                                "best_health_key": best_health_key,
-                                "codebook_health": health,
-                            }
-                            os.makedirs(save_dir_root, exist_ok=True)
-                            torch.save(
-                                state,
-                                os.path.join(
-                                    save_dir_root,
-                                    (
-                                        "checkpoint_best_health.pt"
-                                        if is_healthy
-                                        else "checkpoint_best_candidate.pt"
-                                    ),
-                                ),
+                            best_health_snapshot = health
+                            best_metrics = final_eval_metrics
+                            raw_model = accelerator.unwrap_model(model)
+                            path, is_healthy = save_best_health_checkpoint(
+                                save_dir_root=save_dir_root,
+                                model=raw_model,
+                                optimizer=optimizer,
+                                scheduler=scheduler,
+                                health=health,
+                                best_health_key=best_health_key,
+                                best_metrics=best_metrics,
+                                min_codebook_usage=min_codebook_usage,
+                                progress={"iter": iter},
                             )
                             tqdm.write(
                                 (
@@ -609,7 +714,7 @@ def train(
                                     else "Saved new best candidate (below health gate): "
                                 )
                                 + f"min_usage={health['min_codebook_usage']:.2%}, "
-                                f"collision={health['collision_rate']:.4%}"
+                                f"collision={health['collision_rate']:.4%} -> {path}"
                             )
 
                 if accelerator.is_main_process:
@@ -621,6 +726,8 @@ def train(
                             "optimizer": optimizer.state_dict(),
                             "scheduler": scheduler.state_dict(),
                             "best_health_key": best_health_key,
+                            _BEST_HEALTH_FIELD: best_health_snapshot,
+                            "best_metrics": best_metrics,
                         }
 
                         if not os.path.exists(save_dir_root):
@@ -640,12 +747,22 @@ def train(
         wandb.finish()
 
     if accelerator.is_main_process:
+        # results.json must describe the checkpoint actually selected as best,
+        # not the transient health of the final evaluation. On resume without
+        # any new strict improvement, these are the previous run's values.
+        reported_metrics = dict(final_eval_metrics)
+        if best_metrics:
+            reported_metrics.update(best_metrics)
+        elif best_health_snapshot is not None:
+            reported_metrics.update(
+                metrics_from_health_snapshot(best_health_snapshot)
+            )
         save_run_results(
             save_dir=save_dir_root,
             model="rqvae",
             split=get_run_split(),
             seed=seed,
-            metrics=final_eval_metrics,
+            metrics=reported_metrics,
             config=_run_config,
         )
 

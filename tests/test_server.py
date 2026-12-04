@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shutil
 from argparse import Namespace
 
 import pytest
@@ -159,3 +160,82 @@ def test_startup_failures_cleanup_and_propagate(failure, mocker, tmp_path):
         start.assert_not_called()
     else:
         start.assert_called_once()
+
+
+def test_halt_is_idempotent(mocker, tmp_path):
+    work_path = tmp_path / "runtime"
+    work_path.mkdir()
+    (work_path / "config.json").write_text("{}", encoding="utf-8")
+    mocker.patch(
+        "mosec.server.parse_arguments",
+        return_value=Namespace(
+            path=str(work_path), timeout=3000, wait=10, dry_run=False
+        ),
+    )
+    server = Server()
+    halt_rs = mocker.patch.object(server._rs_runtime_manager, "halt")
+    rm_tree = mocker.spy(shutil, "rmtree")
+    log = mocker.patch("mosec.server.logger.info")
+
+    server._halt()
+    server._halt()
+    server._halt()
+
+    halt_rs.assert_called_once_with()
+    rm_tree.assert_called_once_with(str(work_path), ignore_errors=True)
+    log.assert_called_once_with("mosec cleanup completed")
+    assert server._shutdown.is_set()
+    assert server._shutdown_notify.is_set()
+    assert not work_path.exists()
+
+
+def test_halt_never_raises_on_cleanup_errors(mocker, tmp_path):
+    work_path = tmp_path / "runtime"
+    mocker.patch(
+        "mosec.server.parse_arguments",
+        return_value=Namespace(
+            path=str(work_path), timeout=3000, wait=10, dry_run=False
+        ),
+    )
+    server = Server()
+    halt_rs = mocker.patch.object(
+        server._rs_runtime_manager, "halt", side_effect=RuntimeError("halt failed")
+    )
+    log_error = mocker.patch("mosec.server.logger.exception")
+
+    server._halt()  # should not raise
+    halt_rs.assert_called_once_with()
+    log_error.assert_called_once_with("failed to halt the rust runtime")
+    assert server._halted
+    assert server._shutdown.is_set()
+    assert server._shutdown_notify.is_set()
+
+
+def test_successful_startup_writes_assets_once_and_cleans_up(mocker, tmp_path):
+    class ValidWorker(Worker):
+        def forward(self, data: int) -> int:
+            return data
+
+    work_path = tmp_path / "runtime"
+    mocker.patch(
+        "mosec.server.parse_arguments",
+        return_value=Namespace(
+            path=str(work_path), timeout=3000, wait=10, dry_run=False
+        ),
+    )
+    server = Server()
+    server.append_worker(ValidWorker)
+    from mosec import server as server_module
+
+    write_assets = mocker.spy(server_module, "write_openapi_assets")
+    start = mocker.patch.object(server._rs_runtime_manager, "start")
+    mocker.patch.object(server, "register_daemon")
+    mocker.patch.object(server, "_handle_signal")
+    mocker.patch.object(server, "_manage_py_runtime")
+
+    server.run()
+
+    write_assets.assert_called_once()
+    start.assert_called_once()
+    assert server._halted
+    assert not work_path.exists()

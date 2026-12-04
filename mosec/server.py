@@ -87,6 +87,7 @@ class Server:
         self._daemon: dict[str, subprocess.Popen | mp.Process] = {}
 
         self._server_shutdown: bool = False
+        self._halted: bool = False
 
     def _handle_signal(self):
         signal.signal(signal.SIGTERM, self._terminate)
@@ -171,13 +172,38 @@ class Server:
             sleep(GUARD_CHECK_INTERVAL)
 
     def _halt(self):
-        """Graceful shutdown."""
+        """Graceful shutdown.
+
+        The cleanup is best-effort and idempotent: once it has run, any
+        further call is a no-op, so a startup failure followed by the
+        shutdown in :py:meth:`run` won't remove the directory twice, reset
+        the events again or raise. Errors from individual cleanup steps are
+        logged but never propagated, so they cannot mask the original
+        startup exception.
+        """
+        if self._halted:
+            return
+        self._halted = True
+        self._server_shutdown = True
+
         # notify the rs runtime to shutdown
-        self._shutdown_notify.set()
-        self._rs_runtime_manager.halt()
+        try:
+            self._shutdown_notify.set()
+            self._rs_runtime_manager.halt()
+        # pylint: disable=broad-except
+        except Exception:
+            logger.exception("failed to halt the rust runtime")
         # shutdown py runtime manager
-        self._shutdown.set()
-        shutil.rmtree(self._configs["path"], ignore_errors=True)
+        try:
+            self._shutdown.set()
+        # pylint: disable=broad-except
+        except Exception:
+            logger.exception("failed to set the shutdown event")
+        try:
+            shutil.rmtree(self._configs["path"], ignore_errors=True)
+        # pylint: disable=broad-except
+        except Exception:
+            logger.exception("failed to remove the working directory")
         logger.info("mosec cleanup completed")
 
     def register_daemon(self, name: str, proc: subprocess.Popen):

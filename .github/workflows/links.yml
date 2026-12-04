@@ -1,0 +1,33 @@
+name: Links
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/links.yml"
+      - "**.md"
+      - "**.html"
+  pull_request:
+    paths:
+      - ".github/workflows/links.yml"
+      - "**.md"
+      - "**.html"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linkChecker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Link Checker
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          fail: true
+          args: --verbose --no-progress --format detailed .
